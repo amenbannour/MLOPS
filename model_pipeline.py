@@ -1,13 +1,14 @@
-"""Pipeline XGBoost de réadmission hospitalière à 30 jours.
+"""Pipeline XGBoost de réadmission hospitalière à 30 jours, avec MLflow.
 
-Adapté du notebook Diabetes_Readmission_Modeling.ipynb (cellules 0, 4,
-36, 39-41, 70-72, 87-88). Les fichiers existants ne sont pas écrasés
-par défaut : les nouveaux artefacts sont enregistrés dans artifacts/.
+Conserve les fonctions utilisées par les ateliers précédents.
 """
 
+import json
 from pathlib import Path
 
 import joblib
+import mlflow
+import mlflow.xgboost
 import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.metrics import (
@@ -53,7 +54,7 @@ SELECTED_FEATURES = [
 
 
 def prepare_data(csv_path):
-    """Charger le CSV nettoyé, créer la cible et préparer train/test (80/20)."""
+    """Charger le CSV, créer la cible et préparer les données (80/20)."""
     df = pd.read_csv(csv_path)
     required = SELECTED_FEATURES + ["readmitted"]
     missing = [column for column in required if column not in df.columns]
@@ -62,12 +63,12 @@ def prepare_data(csv_path):
 
     X = df[SELECTED_FEATURES].copy()
     y = (df["readmitted"] == "<30").astype(int)
-
     X_train, X_test, y_train, y_test = train_test_split(
         X, y, test_size=0.2, random_state=42, stratify=y
     )
-    categorical_features = X.select_dtypes(include="object").columns.tolist()
-    numeric_features = X.select_dtypes(exclude="object").columns.tolist()
+    # Prend en charge les types texte récents de pandas 3.
+    categorical_features = X.select_dtypes(include=["object", "str"]).columns.tolist()
+    numeric_features = X.columns.difference(categorical_features, sort=False).tolist()
     preprocessor = ColumnTransformer(
         transformers=[
             ("cat", OneHotEncoder(handle_unknown="ignore"), categorical_features),
@@ -102,7 +103,7 @@ def train_model(X_train, y_train):
 
 
 def evaluate_model(model, X_test, y_test):
-    """Calculer les métriques de classification et la matrice de confusion."""
+    """Calculer les métriques et la matrice de confusion."""
     y_pred = model.predict(X_test)
     y_prob = model.predict_proba(X_test)[:, 1]
     return {
@@ -117,7 +118,7 @@ def evaluate_model(model, X_test, y_test):
 
 
 def save_model(model, preprocessor, output_dir="artifacts"):
-    """Sauvegarder le modèle XGBoost JSON et le préprocesseur Joblib."""
+    """Sauvegarder le modèle XGBoost et le préprocesseur."""
     directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True)
     model_path = directory / "xgb_readmission_model.json"
@@ -128,9 +129,53 @@ def save_model(model, preprocessor, output_dir="artifacts"):
 
 
 def load_model(output_dir="artifacts"):
-    """Recharger les artefacts du pipeline (uniquement depuis une source fiable)."""
+    """Recharger les artefacts du pipeline depuis une source fiable."""
     directory = Path(output_dir)
     model = XGBClassifier()
     model.load_model(str(directory / "xgb_readmission_model.json"))
     preprocessor = joblib.load(directory / "preprocessor.pkl")
     return model, preprocessor
+
+
+def log_mlflow_experiment(model, preprocessor, metrics, output_dir="artifacts"):
+    """Enregistrer paramètres, métriques, modèle et fichiers dans une même run.
+
+    MLflow doit être lancé sur http://127.0.0.1:5000.
+    """
+    mlflow.set_tracking_uri("http://127.0.0.1:5000")
+    mlflow.set_experiment("Hospital_Readmission_XGBoost")
+
+    with mlflow.start_run(run_name="xgboost_prefect") as run:
+        params = model.get_params()
+        tracked_keys = [
+            "n_estimators",
+            "max_depth",
+            "learning_rate",
+            "subsample",
+            "colsample_bytree",
+            "scale_pos_weight",
+            "objective",
+            "eval_metric",
+            "random_state",
+        ]
+        mlflow.log_params({key: params[key] for key in tracked_keys})
+        mlflow.log_param("test_size", 0.2)
+        mlflow.log_param("n_features_original", len(SELECTED_FEATURES))
+
+        mlflow.log_metrics(
+            {key: value for key, value in metrics.items() if key != "confusion_matrix"}
+        )
+
+        paths = save_model(model, preprocessor, output_dir)
+        for path in paths:
+            mlflow.log_artifact(str(path), artifact_path="saved_files")
+
+        # La matrice de confusion n'est pas une métrique scalaire.
+        mlflow.log_dict(
+            {"confusion_matrix": metrics["confusion_matrix"]},
+            "evaluation/confusion_matrix.json",
+        )
+
+        # XGBClassifier est un modèle XGBoost : utiliser le flavor dédié.
+        mlflow.xgboost.log_model(model, name="xgboost_readmission")
+        return run.info.run_id

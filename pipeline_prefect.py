@@ -1,5 +1,4 @@
-
-"""Ateliers 3 et 4 MLOps : orchestration Prefect et API FastAPI.
+"""Ateliers 3, 4 et 5 MLOps : Prefect, FastAPI et MLflow.
 
 Pipeline sans audit de sécurité, conformément à la consigne du TP.
 """
@@ -20,6 +19,7 @@ from model_pipeline import (
     evaluate_model,
     save_model,
     load_model,
+    log_mlflow_experiment,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -35,6 +35,7 @@ CODE_FILES = [
 # 1. FONCTION UTILITAIRE
 # ============================================================
 
+
 def command(*args):
     """Exécuter une commande dans l'environnement Python actif."""
     subprocess.run(list(args), cwd=ROOT, check=True)
@@ -43,6 +44,7 @@ def command(*args):
 # ============================================================
 # 2. TASKS : QUALITÉ DU CODE
 # ============================================================
+
 
 @task(name="Installer les dependances", log_prints=True)
 def install_dependencies():
@@ -59,7 +61,7 @@ def install_dependencies():
 
 @task(name="Formatter le code", log_prints=True)
 def format_code():
-    """Formater les trois fichiers Python du pipeline."""
+    """Formater les fichiers Python du pipeline."""
     command(
         sys.executable,
         "-m",
@@ -98,9 +100,10 @@ def unit_tests():
 # 3. TASKS : MACHINE LEARNING
 # ============================================================
 
+
 @task(name="Preparer les donnees")
 def prepare_task(data_path):
-    """Préparer les données pour l'entraînement et l'évaluation."""
+    """Préparer les données."""
     return prepare_data(str(ROOT / data_path))
 
 
@@ -122,13 +125,13 @@ def save_task(model, preprocessor, output_dir):
 
 @task(name="Charger le modele")
 def load_task(output_dir):
-    """Charger le modèle et le préprocesseur sauvegardés."""
+    """Charger les artefacts sauvegardés."""
     return load_model(str(ROOT / output_dir))
 
 
 @task(name="Evaluer le modele")
 def evaluate_task(model, X_test, y_test):
-    """Évaluer les performances du modèle."""
+    """Calculer les métriques de classification."""
     metrics = evaluate_model(model, X_test, y_test)
 
     get_run_logger().info(
@@ -141,12 +144,9 @@ def evaluate_task(model, X_test, y_test):
 
 @task(name="Predire un exemple")
 def predict_task(model, X_test):
-    """Réaliser une prédiction sur le premier patient du test."""
+    """Prédire la réadmission du premier patient du test."""
     prediction = int(model.predict(X_test[:1])[0])
-
-    probability = float(
-        model.predict_proba(X_test[:1])[0, 1]
-    )
+    probability = float(model.predict_proba(X_test[:1])[0, 1])
 
     get_run_logger().info(
         "Exemple : classe=%s, proba=%.4f",
@@ -161,30 +161,25 @@ def predict_task(model, X_test):
 
 
 # ============================================================
-# 4. NOUVELLE TASK : FASTAPI (ATELIER 4)
+# 4. TASK : FASTAPI (ATELIER 4)
 # ============================================================
+
 
 @task(name="Demarrer API FastAPI", log_prints=True)
 def start_api_task():
-    """Démarrer le serveur FastAPI en arrière-plan sur le port 8000."""
+    """Démarrer FastAPI en arrière-plan sur le port 8000."""
 
-    # Vérifier que le fichier FastAPI existe
     api_file = ROOT / "api_fastapi.py"
 
     if not api_file.is_file():
-        raise FileNotFoundError(
-            "Le fichier api_fastapi.py est introuvable."
-        )
+        raise FileNotFoundError("Le fichier api_fastapi.py est introuvable.")
 
-    # Vérifier si le port 8000 est déjà utilisé
     with socket.socket() as sock:
         if sock.connect_ex(("127.0.0.1", 8000)) == 0:
             raise RuntimeError(
-                "Le port 8000 est déjà utilisé. "
-                "Arrête ton ancien serveur FastAPI avec Ctrl+C."
+                "Le port 8000 est déjà utilisé. " "Arrête ton ancien serveur FastAPI."
             )
 
-    # Lancer FastAPI dans un processus indépendant
     with open(ROOT / "uvicorn.log", "a") as logfile:
         process = subprocess.Popen(
             [
@@ -203,13 +198,10 @@ def start_api_task():
             start_new_session=True,
         )
 
-    # Vérifier que le processus ne s'est pas arrêté immédiatement
     time.sleep(2)
 
     if process.poll() is not None:
-        raise RuntimeError(
-            "FastAPI n'a pas démarré. Consulte le fichier uvicorn.log."
-        )
+        raise RuntimeError("FastAPI n'a pas démarré. Consulte uvicorn.log.")
 
     get_run_logger().info(
         "Serveur FastAPI demarre avec PID %s",
@@ -223,8 +215,33 @@ def start_api_task():
 
 
 # ============================================================
-# 5. FLOWS PREFECT
+# 5. NOUVELLE TASK : MLFLOW (ATELIER 5)
 # ============================================================
+
+
+@task(name="Enregistrer experience MLflow", log_prints=True)
+def mlflow_task(model, preprocessor, metrics, output_dir):
+    """Enregistrer paramètres, métriques et modèle avec MLflow."""
+
+    run_id = log_mlflow_experiment(
+        model,
+        preprocessor,
+        metrics,
+        str(ROOT / output_dir),
+    )
+
+    get_run_logger().info(
+        "Experience MLflow enregistree : %s",
+        run_id,
+    )
+
+    return run_id
+
+
+# ============================================================
+# 6. FLOWS PREFECT
+# ============================================================
+
 
 @flow(name="code", log_prints=True)
 def code_flow():
@@ -241,6 +258,7 @@ def train_flow(
     output_dir="artifacts",
 ):
     """Préparer, entraîner et sauvegarder le modèle."""
+
     X_train, _, y_train, _, preprocessor = prepare_task(data_path)
 
     model = train_task(X_train, y_train)
@@ -259,7 +277,8 @@ def evaluate_flow(
     data_path="diabetes_cleaned.csv",
     output_dir="artifacts",
 ):
-    """Charger et évaluer un modèle déjà entraîné."""
+    """Charger un modèle existant et l'évaluer."""
+
     _, X_test, _, y_test, _ = prepare_task(data_path)
 
     model, _ = load_task(output_dir)
@@ -272,49 +291,51 @@ def all_flow(
     data_path="diabetes_cleaned.csv",
     output_dir="artifacts",
 ):
-    """Exécuter le pipeline MLOps complet, sans sécurité."""
+    """Exécuter le pipeline complet avec suivi MLflow."""
 
-    # Vérifications du code
+    # Étape 1 : Contrôles de qualité
     code_flow()
 
-    # Préparation des données
-    X_train, X_test, y_train, y_test, preprocessor = prepare_task(
-        data_path
-    )
+    # Étape 2 : Préparation des données
+    X_train, X_test, y_train, y_test, preprocessor = prepare_task(data_path)
 
-    # Entraînement
+    # Étape 3 : Entraînement
     model = train_task(X_train, y_train)
 
-    # Sauvegarde
+    # Étape 4 : Sauvegarde du modèle
     save_task(model, preprocessor, output_dir)
 
-    # Évaluation
+    # Étape 5 : Évaluation
     metrics = evaluate_task(model, X_test, y_test)
 
-    # Prédiction
+    # Étape 6 : Enregistrement dans MLflow
+    mlflow_task(model, preprocessor, metrics, output_dir)
+
+    # Étape 7 : Prédiction
     predict_task(model, X_test)
 
     return metrics
 
 
 # ============================================================
-# 6. NOUVEAU FLOW FASTAPI (ATELIER 4)
+# 7. FLOW FASTAPI (ATELIER 4)
 # ============================================================
+
 
 @flow(name="api", log_prints=True)
 def api_flow():
-    """Démarrer le service REST FastAPI depuis Prefect."""
+    """Démarrer FastAPI depuis Prefect."""
     return start_api_task()
 
 
 # ============================================================
-# 7. MENU PRINCIPAL
+# 8. MENU PRINCIPAL
 # ============================================================
 
 if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(
-        description="Ateliers 3 et 4 : orchestration Prefect"
+        description="Ateliers 3, 4 et 5 : Prefect, FastAPI et MLflow"
     )
 
     parser.add_argument(
